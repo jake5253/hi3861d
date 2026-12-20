@@ -111,6 +111,7 @@ struct daemon_state {
     uint8_t gw[4];
     uint8_t mask[4];
     uint8_t dns[4];
+    uint8_t dns2[4];
     bool has_ip;
 
     uint8_t link_state;
@@ -512,11 +513,14 @@ static void write_status_file(void)
                 g_state.gw[0], g_state.gw[1], g_state.gw[2], g_state.gw[3]);
         fprintf(fp, "DNS=%u.%u.%u.%u\n",
                 g_state.dns[0], g_state.dns[1], g_state.dns[2], g_state.dns[3]);
+        fprintf(fp, "DNS2=%u.%u.%u.%u\n",
+                g_state.dns2[0], g_state.dns2[1], g_state.dns2[2], g_state.dns2[3]);
     } else {
         fprintf(fp, "IP=0.0.0.0\n");
         fprintf(fp, "NETMASK=0.0.0.0\n");
         fprintf(fp, "GATEWAY=0.0.0.0\n");
         fprintf(fp, "DNS=0.0.0.0\n");
+        fprintf(fp, "DNS2=0.0.0.0\n");
     }
 
     fprintf(fp, "HB_SENT=%u\n", g_state.hb_sent);
@@ -586,6 +590,13 @@ static void handle_incoming_payload(const uint8_t *p, size_t len)
                 memcpy(g_state.gw,   &p[12], 4);
                 memcpy(g_state.mask, &p[16], 4);
                 memcpy(g_state.dns,  &p[20], 4);
+                /* The reply carries two DNS servers (inner length 20). The first
+                 * can be the router's IPv6 server cut to 4 bytes (seen on
+                 * hardware: 2606:380:... reported as 38.6.3.128), so keep both. */
+                if (len >= 28)
+                    memcpy(g_state.dns2, &p[24], 4);
+                else
+                    memset(g_state.dns2, 0, 4);
 
                 bool non_zero = (g_state.ip[0] || g_state.ip[1] || g_state.ip[2] || g_state.ip[3]);
                 g_state.has_ip = non_zero;
