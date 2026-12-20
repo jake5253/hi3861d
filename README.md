@@ -97,35 +97,24 @@ LAST_SEEN_S=0
 
 ## Building
 
-### 1. Automated Build
-Run `./build.sh`:
-- Compiles static MIPS32-EL uClibc binaries using `mipsel-linux-gcc` if present.
-- Uses Docker with the Bootlin `mips32el--uclibc--stable-2018.02-2` toolchain if Docker is running.
-- Falls back to host native binaries and runs the `-T` byte-exact framing verification.
+Thingino builds both tools with its toolchain (package `hi3861d` in the
+`thingino-firmware` tree of this workspace). For a manual cross-build:
 
-### 2. Manual Cross-Compilation
 ```bash
-make clean
-make CROSS_COMPILE=mipsel-linux- static
+make CROSS_COMPILE=mipsel-linux-
 ```
 
-### 3. Verification Self-Test
+Self-test of the message framing on the host:
+
 ```bash
-make test
-# or:
-./hi3861d -T
+make test        # or: ./hi3861d -T
 ```
 
 ---
 
-## Init Script Integration
+## Running
 
-An init script is included: [`S37hi3861d`](file:///home/j/Development/t31-re/netlink-util/S37hi3861d).
-Copy to `/etc/init.d/S37hi3861d` (or `/mnt/mmc01/init.d/` on SD card):
-
-```bash
-/etc/init.d/S37hi3861d start    # Starts daemon in background
-/etc/init.d/S37hi3861d status   # Displays /tmp/hi3861_status
-/etc/init.d/S37hi3861d reload   # Sends SIGHUP to reload credentials
-/etc/init.d/S37hi3861d stop     # Clean shutdown (SIGTERM)
-```
+On Thingino, init supervises the daemon: `/etc/inittab` respawns
+`/usr/sbin/hi3861d-run` (package `wifi-hi3861l`), which runs `hi3861d -f`
+with the credentials from `/etc/wpa_supplicant.conf` and logs to syslog.
+`touch /run/hi3861d.hold` pauses the respawn, for example to unload the driver.
