@@ -1,0 +1,95 @@
+#!/bin/sh
+# /etc/init.d/S37hi3861d  (or /mnt/mmc/init.d/S37hi3861d)
+#
+# Init script for the Hi3861L Netlink Control & Keepalive Daemon.
+# Keeps the Ingenic T31 from resetting after 180s and maintains Wi-Fi status.
+
+DAEMON="/usr/sbin/hi3861d"
+[ -x "$DAEMON" ] || DAEMON="/mnt/mmc01/hi3861d"
+[ -x "$DAEMON" ] || DAEMON="/tmp/hi3861d"
+
+PIDFILE="/var/run/hi3861d.pid"
+[ -d /var/run ] || PIDFILE="/tmp/hi3861d.pid"
+STATUSFILE="/tmp/hi3861_status"
+CONF="/etc/wpa_supplicant.conf"
+[ -f "$CONF" ] || CONF="/tmp/wpa_supplicant.conf"
+
+start() {
+    echo -n "Starting hi3861d: "
+    if [ ! -x "$DAEMON" ]; then
+        echo "FAILED (executable not found)"
+        return 1
+    fi
+
+    ARGS="-d -p $PIDFILE -S $STATUSFILE"
+    if [ -f "$CONF" ]; then
+        ARGS="$ARGS -c $CONF"
+    fi
+
+    $DAEMON $ARGS
+    if [ $? -eq 0 ]; then
+        echo "OK"
+    else
+        echo "FAILED"
+    fi
+}
+
+stop() {
+    echo -n "Stopping hi3861d: "
+    if [ -f "$PIDFILE" ]; then
+        kill $(cat "$PIDFILE") 2>/dev/null
+        rm -f "$PIDFILE"
+        echo "OK"
+    else
+        killall hi3861d 2>/dev/null
+        echo "OK"
+    fi
+}
+
+reload() {
+    echo -n "Reloading hi3861d credentials: "
+    if [ -x "/usr/bin/hi3861ctl" ]; then
+        /usr/bin/hi3861ctl reload 2>/dev/null
+        echo "OK"
+    elif [ -f "$PIDFILE" ]; then
+        kill -HUP $(cat "$PIDFILE") 2>/dev/null
+        echo "OK"
+    else
+        killall -HUP hi3861d 2>/dev/null
+        echo "OK"
+    fi
+}
+
+status() {
+    if [ -f "$STATUSFILE" ]; then
+        cat "$STATUSFILE"
+    else
+        echo "hi3861d status file ($STATUSFILE) not present."
+    fi
+}
+
+case "$1" in
+    start)
+        start
+        ;;
+    stop)
+        stop
+        ;;
+    restart)
+        stop
+        sleep 1
+        start
+        ;;
+    reload)
+        reload
+        ;;
+    status)
+        status
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|reload|status}"
+        exit 1
+        ;;
+esac
+
+exit 0
