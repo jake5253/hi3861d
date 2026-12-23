@@ -118,3 +118,7 @@ On Thingino, init supervises the daemon: `/etc/inittab` respawns
 `/usr/sbin/hi3861d-run` (package `wifi-hi3861l`), which runs `hi3861d -f`
 with the credentials from `/etc/wpa_supplicant.conf` and logs to syslog.
 `touch /run/hi3861d.hold` pauses the respawn, for example to unload the driver.
+
+## License
+
+MIT; see `LICENSE`.
