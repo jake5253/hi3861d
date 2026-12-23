@@ -40,7 +40,16 @@ hi3861ctl status
 
 # Test daemon responsiveness:
 hi3861ctl ping
+
+# Start the chip's open softAP (command 0x07, SSID 1..31 bytes); used by the
+# setup portal (hi3861-portal in Thingino's wifi-hi3861l package):
+hi3861ctl ap-start THINGINO-a1b2
+
+# Stop it (command 0x09, the disconnect, which also stops the softAP):
+hi3861ctl ap-stop
 ```
+
+After `ap-start`, the chip reports its AP MAC (station MAC + 1) and AP address (`192.168.0.1/24`); they go to the status file as `MAC=` and `IP=`, with `MODE=AP`. The chip runs DHCP for AP clients itself. New credentials (`set-wifi`, `load-config`, `reload`) or a CONNECTED poll set `MODE=STA` again.
 
 ### Method 2: SIGHUP Signal Reload
 
@@ -77,6 +86,7 @@ Maintains an atomic, shell-sourceable status file updated on state transitions:
 ```ini
 STATE=CONNECTED
 STATE_ID=2
+MODE=STA
 RSSI=-38
 MAC=00:11:22:33:44:55
 IP=192.168.1.150

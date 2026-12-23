@@ -222,6 +222,8 @@ static void print_usage(const char *progname)
         "  load-config <file>         Extract credentials from file and apply them\n"
         "  reload                     Tell daemon to reload /etc/wpa_supplicant.conf\n"
         "  status                     Query link state, IP lease, RSSI, and statistics\n"
+        "  ap-start <ssid>            Start the chip's open softAP (SSID 1..31 bytes)\n"
+        "  ap-stop                    Stop the softAP (sends the disconnect command)\n"
         "  ping                       Check if daemon is responding\n\n"
         "Options:\n"
         "  -n, --no-save              set-wifi: do not write " WIFI_CONF_FILE "\n"
@@ -349,6 +351,17 @@ int main(int argc, char **argv)
         rc = send_command(fd, "RELOAD\n");
     } else if (strcasecmp(action, "status") == 0) {
         rc = send_command(fd, "STATUS\n");
+    } else if (strcasecmp(action, "ap-start") == 0) {
+        if (optind + 1 >= argc || !argv[optind + 1][0] ||
+            strlen(argv[optind + 1]) > 31 || strpbrk(argv[optind + 1], "\t\r\n")) {
+            fprintf(stderr, "Error: 'ap-start' requires an SSID of 1..31 bytes.\n");
+            close(fd);
+            return 1;
+        }
+        snprintf(cmd_buf, sizeof(cmd_buf), "AP_START %s\n", argv[optind + 1]);
+        rc = send_command(fd, cmd_buf);
+    } else if (strcasecmp(action, "ap-stop") == 0) {
+        rc = send_command(fd, "AP_STOP\n");
     } else if (strcasecmp(action, "ping") == 0) {
         rc = send_command(fd, "PING\n");
     } else {

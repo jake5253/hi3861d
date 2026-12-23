@@ -57,6 +57,15 @@
 #define CMD_SET_WIFI        0x0815
 #define CMD_SET_ID          0x2f20
 
+/* Commands with data: the inner checksum depends on the data, so these are
+ * plain command bytes and the checksum is computed when the message is built
+ * (cmd_with_checksum). ppsapp FUN_004444ec (softAP) and FUN_00444404
+ * (disconnect). The softAP is open (stock has no password field); the
+ * disconnect also stops a running softAP. */
+#define CMDB_SOFTAP         0x07
+#define CMDB_DISCONNECT     0x09
+#define SOFTAP_SSID_LEN     32
+
 #define HELLO_ID            0xa5
 #define CMD_ID_START        0xa6
 
@@ -127,6 +136,8 @@ struct daemon_state {
 
     uint64_t start_ms;
     uint64_t last_rx_ms;
+
+    bool ap_mode;          /* softAP requested and not stopped since */
 };
 
 /* Globals */
@@ -320,6 +331,17 @@ static size_t build_cmd(uint8_t *p, uint8_t outer_type, uint8_t id, uint16_t seq
     return (size_t)(OUTER_HDR_LEN + inner);
 }
 
+/* The 16-bit "cmd" field of build_cmd is <checksum> | <command> << 8. The
+ * checksum is the low byte of the sum of inner bytes 2..end: the command,
+ * the inner length and the data. */
+static uint16_t cmd_with_checksum(uint8_t cmd, const uint8_t *data, uint16_t dlen)
+{
+    uint16_t inner = (uint16_t)(INNER_HDR_LEN + dlen);
+    unsigned sum = cmd + (inner & 0xff) + (inner >> 8);
+    for (uint16_t i = 0; i < dlen; i++) sum += data[i];
+    return (uint16_t)(((uint16_t)cmd << 8) | (sum & 0xff));
+}
+
 /* Transmit framed message via Netlink socket */
 static int nl_send(const uint8_t *payload, size_t payload_len)
 {
@@ -432,6 +454,27 @@ static int send_credentials(const char *ssid, const char *key)
     return rc;
 }
 
+/* Start the open softAP (0x07). The chip answers with its AP MAC (type 3)
+ * and AP address (type 5), which land in the status file. */
+static int send_softap(const char *ssid)
+{
+    uint8_t data[SOFTAP_SSID_LEN];
+    memset(data, 0, sizeof(data));
+    size_t sl = strlen(ssid);
+    if (sl > SOFTAP_SSID_LEN - 1) sl = SOFTAP_SSID_LEN - 1;
+    memcpy(data, ssid, sl);
+    log_msg(LOG_INFO, "Starting softAP (0x07), SSID: %s", ssid);
+    return send_command(cmd_with_checksum(CMDB_SOFTAP, data, sizeof(data)), data, sizeof(data));
+}
+
+/* Disconnect (0x09): drops the station link, or stops the softAP. The chip
+ * then reports its station MAC and IP 0.0.0.0. */
+static int send_disconnect(void)
+{
+    log_msg(LOG_INFO, "Sending disconnect (0x09)");
+    return send_command(cmd_with_checksum(CMDB_DISCONNECT, NULL, 0), NULL, 0);
+}
+
 /* Device ID command (0x2f20) */
 static int send_device_id(const char *id)
 {
@@ -490,6 +533,7 @@ static void write_status_file(void)
 
     fprintf(fp, "STATE=%s\n", state_str);
     fprintf(fp, "STATE_ID=%u\n", g_state.link_state);
+    fprintf(fp, "MODE=%s\n", g_state.ap_mode ? "AP" : "STA");
     if (g_state.has_link_state) {
         fprintf(fp, "RSSI=%d\n", g_state.rssi);
     } else {
@@ -631,6 +675,9 @@ static void handle_incoming_payload(const uint8_t *p, size_t len)
                     g_state.rssi = get_le32(&p[20]);
                     g_state.has_link_state = true;
                     g_state.poll_recv++;
+                    /* Joined a network: the chip has left AP mode. */
+                    if (g_state.link_state == LINK_STATE_CONNECTED)
+                        g_state.ap_mode = false;
 
                     if (old_state != g_state.link_state) {
                         const char *s = (g_state.link_state == LINK_STATE_CONNECTED) ? "CONNECTED" :
@@ -895,6 +942,7 @@ static void handle_control_connection(void)
             safe_strcpy(g_cfg.ssid, new_ssid, sizeof(g_cfg.ssid));
             safe_strcpy(g_cfg.key, new_key, sizeof(g_cfg.key));
             g_cfg.has_credentials = true;
+            g_state.ap_mode = false;    /* credentials move the chip to station mode */
 
             send_credentials(new_ssid, new_key);
             drain_messages(200);
@@ -911,6 +959,7 @@ static void handle_control_connection(void)
 
         if (load_config_file(cf, g_cfg.ssid, g_cfg.key) == 0) {
             g_cfg.has_credentials = true;
+            g_state.ap_mode = false;
             send_credentials(g_cfg.ssid, g_cfg.key);
             drain_messages(200);
             const char *resp = "OK Config reloaded and applied\n";
@@ -919,6 +968,29 @@ static void handle_control_connection(void)
             const char *resp = "ERR Failed to load config file\n";
             if (write(cfd, resp, strlen(resp)) < 0) { /* ignore */ }
         }
+    } else if (strncasecmp(buf, "AP_START ", 9) == 0) {
+        const char *ssid = buf + 9;
+        while (*ssid == ' ') ssid++;
+        size_t sl = strlen(ssid);
+        if (sl == 0 || sl >= SOFTAP_SSID_LEN) {
+            const char *resp = "ERR SSID must be 1..31 bytes\n";
+            if (write(cfd, resp, strlen(resp)) < 0) { /* ignore */ }
+        } else {
+            g_state.ap_mode = true;
+            g_state.has_ip = false;
+            send_softap(ssid);
+            drain_messages(300);
+            write_status_file();
+            const char *resp = "OK softAP started\n";
+            if (write(cfd, resp, strlen(resp)) < 0) { /* ignore */ }
+        }
+    } else if (strcasecmp(buf, "AP_STOP") == 0) {
+        send_disconnect();
+        g_state.ap_mode = false;
+        drain_messages(300);
+        write_status_file();
+        const char *resp = "OK softAP stopped\n";
+        if (write(cfd, resp, strlen(resp)) < 0) { /* ignore */ }
     } else if (strcasecmp(buf, "STATUS") == 0) {
         char resp[512];
         const char *state_str = (g_state.link_state == LINK_STATE_CONNECTED) ? "CONNECTED" :
@@ -930,12 +1002,13 @@ static void handle_control_connection(void)
         snprintf(resp, sizeof(resp),
                  "STATE=%s\n"
                  "STATE_ID=%u\n"
+                 "MODE=%s\n"
                  "RSSI=%d\n"
                  "MAC=%02X:%02X:%02X:%02X:%02X:%02X\n"
                  "IP=%u.%u.%u.%u\n"
                  "UPTIME_S=%u\n"
                  "HB_COUNT=%u\n",
-                 state_str, g_state.link_state, g_state.rssi,
+                 state_str, g_state.link_state, g_state.ap_mode ? "AP" : "STA", g_state.rssi,
                  g_state.mac[0], g_state.mac[1], g_state.mac[2],
                  g_state.mac[3], g_state.mac[4], g_state.mac[5],
                  g_state.ip[0], g_state.ip[1], g_state.ip[2], g_state.ip[3],
@@ -1075,6 +1148,22 @@ static int run_framing_verification(void)
 
     n = build_simple(p, MT_GET_IP, 0);
     errors += hexcmp("get IP (type 5)", p, n, "5505000000000000");
+
+    /* Bytes sent to the chip on 2026-12-23 (aptest runs), where the chip
+     * started the AP and, after the disconnect, stopped it. */
+    {
+        uint8_t ssid[SOFTAP_SSID_LEN] = "C2-APTEST";
+        n = build_cmd(p, MT_CMD_REQ, 0xa8, 0, cmd_with_checksum(CMDB_SOFTAP, ssid, sizeof(ssid)),
+                      ssid, sizeof(ssid));
+        errors += hexcmp("softAP 0x07 (C2-APTEST)", p, n,
+                         "5501a80000002800" "55a2070000002800"
+                         "43322d4150544553540000000000000000000000000000000000000000000000");
+        n = build_cmd(p, MT_CMD_REQ, 0xb3, 0, cmd_with_checksum(CMDB_DISCONNECT, NULL, 0), NULL, 0);
+        errors += hexcmp("disconnect 0x09", p, n, "5501b30000000800" "5511090000000800");
+        n = build_cmd(p, MT_CMD_REQ, 0xa9, 0, cmd_with_checksum(0x02, NULL, 0), NULL, 0);
+        errors += hexcmp("checksum helper matches status poll 0x020a", p, n,
+                         "5501a90000000800" "550a020000000800");
+    }
 
     n = build_simple(p, MT_HEARTBEAT, 0);
     errors += hexcmp("heartbeat (type 4)", p, n, "5504000000000000");
