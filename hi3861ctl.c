@@ -225,7 +225,21 @@ static void print_usage(const char *progname)
         "  ap-start <ssid>            Start the chip's open softAP (SSID 1..31 bytes)\n"
         "  ap-stop                    Stop the softAP (sends the disconnect command)\n"
         "  scan                       Scan for networks; prints wpa_cli scan_results format\n"
-        "  ping                       Check if daemon is responding\n\n"
+        "  ping                       Check if daemon is responding\n"
+        "\nBattery / wake commands (see README):\n"
+        "  bootinfo [refresh]         Chip boot info: wake reason, battery, chip firmware\n"
+        "  keepalive <host> <port> <interval_s> [id]\n"
+        "                             Give the chip its keepalive server (0x14 + 0x31)\n"
+        "  server-get                 Read the server the chip stores (0x28)\n"
+        "  server-set <host> <port>   Set the stored server (0x29)\n"
+        "  online                     Tell the chip the device is online (0x2b)\n"
+        "  pir-enable 0|1|3           PIR off / on (0x16)\n"
+        "  pir-sens <sens> <pulse>    PIR sensitivity (0x15); stock: 20 1\n"
+        "  alarm-interval <s>         Minimum seconds between PIR alarms (0x1a)\n"
+        "  tamper 0|1                 Tamper alarm off / on (0x1d)\n"
+        "  pir-config                 Read the chip's PIR config (0x64 -> 0x65)\n"
+        "  standby <plan_diff_s>      Power the T31 off until a wake (0x03);\n"
+        "                             battery build only\n\n"
         "Options:\n"
         "  -n, --no-save              set-wifi: do not write " WIFI_CONF_FILE "\n"
         "  -u, --socket <path>        Custom path to hi3861d control socket\n"
@@ -368,9 +382,48 @@ int main(int argc, char **argv)
     } else if (strcasecmp(action, "ping") == 0) {
         rc = send_command(fd, "PING\n");
     } else {
-        fprintf(stderr, "Unknown command: %s\n", action);
-        print_usage(argv[0]);
-        rc = 1;
+        /* Battery / wake commands: name, control word, argument count. */
+        static const struct { const char *name, *word; int min, max; } t[] = {
+            { "bootinfo",       "BOOTINFO",       0, 1 },
+            { "keepalive",      "KEEPALIVE",      3, 4 },
+            { "server-get",     "SERVER_GET",     0, 0 },
+            { "server-set",     "SERVER_SET",     2, 2 },
+            { "online",         "ONLINE",         0, 0 },
+            { "pir-enable",     "PIR_ENABLE",     1, 1 },
+            { "pir-sens",       "PIR_SENS",       2, 2 },
+            { "alarm-interval", "ALARM_INTERVAL", 1, 1 },
+            { "tamper",         "TAMPER",         1, 1 },
+            { "pir-config",     "PIR_CONFIG",     0, 0 },
+            { "standby",        "STANDBY",        1, 1 },
+        };
+        int nargs = argc - optind - 1;
+        size_t i;
+        for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+            if (strcasecmp(action, t[i].name) == 0) break;
+        if (i == sizeof(t) / sizeof(t[0])) {
+            fprintf(stderr, "Unknown command: %s\n", action);
+            print_usage(argv[0]);
+            close(fd);
+            return 1;
+        }
+        if (nargs < t[i].min || nargs > t[i].max) {
+            fprintf(stderr, "Error: '%s' takes %d..%d argument(s); see -h.\n",
+                    t[i].name, t[i].min, t[i].max);
+            close(fd);
+            return 1;
+        }
+        size_t o = (size_t)snprintf(cmd_buf, sizeof(cmd_buf), "%s", t[i].word);
+        for (int a = optind + 1; a < argc; a++) {
+            if (strpbrk(argv[a], " \t\r\n")) {
+                fprintf(stderr, "Error: arguments may not contain spaces.\n");
+                close(fd);
+                return 1;
+            }
+            o += (size_t)snprintf(cmd_buf + o, sizeof(cmd_buf) - o, " %s", argv[a]);
+            if (o >= sizeof(cmd_buf) - 2) break;
+        }
+        snprintf(cmd_buf + o, sizeof(cmd_buf) - o, "\n");
+        rc = send_command(fd, cmd_buf);
     }
 
     close(fd);

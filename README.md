@@ -111,6 +111,28 @@ LAST_SEEN_S=0
 
 ---
 
+## Battery camera: wake sources, keepalive server, standby
+
+The Hi3861L firmware is built for a battery camera. It stays on Wi-Fi while the T31 is off, and it powers the T31 back on for a PIR trigger, the button, the tamper switch, a wake packet from its keepalive server, or a timer. These commands give `hi3861d` the controls stock ppsapp uses for that. Layouts come from ppsapp in Ghidra; confidence labels are in the workspace notes (`2026-12-23_command_map`, `2026-12-25_pir_settings`, `2026-12-25_remote-wake`).
+
+| `hi3861ctl` | Chip command | What it does |
+|---|---|---|
+| `bootinfo [refresh]` | hello payload / 0x24 | Chip firmware, **wake reason** (byte 6: key, pir, keepalive, tamper, net), battery state and %, RSSI, chip RTC |
+| `keepalive <host> <port> <interval_s> [id]` | 0x14 + 0x31 | Gives the chip the server it holds a keepalive with while the T31 is off. 0x14 is a 0x164-byte block (host at +0, u16 port at +0x140, 32-byte device string at +0x142), sent as two messages (u32 offset + up to 0x100 bytes) |
+| `server-get`, `server-set <host> <port>` | 0x28, 0x29 | Read and set the stored server (host[32], u16 port) |
+| `online` | 0x2b | "Device online" |
+| `pir-enable 0\|1\|3`, `pir-sens <sens> <pulse>` | 0x16, 0x15 (outer type 6) | PIR on/off and sensitivity. Stock sent sens 20, pulse 1 |
+| `alarm-interval <s>` | 0x1a | Minimum seconds between PIR alarms (stock levels: 60, 120, 180, 300, 600) |
+| `tamper 0\|1` | 0x1d | Tamper alarm |
+| `pir-config` | 0x64 → event 0x65 | Reads the chip's PIR config (byte 1 pulse, byte 2 blind time) |
+| `standby <plan_diff_s>` | 0x03 | **Battery build only** (`make STANDBY=1`). Powers the T31 off until a wake event. Without `STANDBY=1` the daemon answers with an error |
+
+**Events:** key (0x04), PIR (0x05), tamper (0x1c), keepalive wake packet (0x25) and the chip-side reset key (0x01) are counted in the status file (`EV_KEY`, `EV_PIR`, `EV_TAMPER`, `EV_KEEPALIVE`, `EV_RESET_KEY`, `LAST_EVENT`, `LAST_EVENT_S`). Each one also runs `<hook> <event>` in the background, with the event name as the only argument. The hook is `/usr/sbin/hi3861-event` by default (`-e` changes it; `-e ""` turns it off), and it is skipped if missing. Event data is never logged: event 0x19 carries Wi-Fi credentials.
+
+The status file also gets `WAKE_REASON`, `WAKE`, `CHIP_FW`, `BATTERY_STATE` and `BATTERY_PCT` from the boot info.
+
+---
+
 ## Building
 
 Thingino builds both tools with its toolchain (package `hi3861d` in the

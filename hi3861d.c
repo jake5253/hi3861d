@@ -35,6 +35,7 @@
 #include <sys/types.h>
 #include <sys/sysinfo.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <getopt.h>
 #include <linux/netlink.h>
 
@@ -81,6 +82,56 @@
 #define SCAN_REC_RSSI       0x2c    /* i32, dBm */
 #define SCAN_MAX_RESULTS    32
 
+/* Battery-camera commands, laid out as ppsapp builds them
+ * (hal/pps_hi3861l_api.c; read in Ghidra). Outer type 6 where ppsapp uses it.
+ * Standby: plan_diff is the seconds to the next alarm/sleep schedule change,
+ * not a wake timer (a 120 s value did not wake the T31). */
+#define CMDB_STANDBY        0x03    /* u32 1, u32 0, u32 plan_diff; T31 off until a wake */
+#define CMDB_ACTIVE_INFO    0x14    /* keepalive server block, in chunks (0x442554) */
+#define CMDB_PIR_SENS       0x15    /* type 6: u16 3, u8 sens, u8 pulse, 8 x 0 */
+#define CMDB_PIR_ENABLE     0x16    /* type 6: u8 0 off / 1 on / 3 on (some models), 3 x 0 */
+#define CMDB_ALARM_INTERVAL 0x1a    /* BE u16 seconds, 2 x 0 */
+#define CMDB_TAMPER         0x1d    /* u8 enable, 3 x 0 */
+#define CMDB_BOOTINFO       0x24    /* reply: the 32-byte boot info */
+#define CMDB_GET_SERVER     0x28    /* reply: host[32], u16 port */
+#define CMDB_SET_SERVER     0x29    /* host[32], u16 port, 2 x 0 */
+#define CMDB_ONLINE         0x2b    /* no data */
+#define CMDB_KA_INTERVAL    0x31    /* BE u16 seconds, 2 x 0 */
+#define CMDB_GET_PIR_CONFIG 0x64    /* answered by event 0x65 */
+
+/* 0x14 block (0x44e0cc): host at +0, u16 port at +0x140, a 32-byte device
+ * string at +0x142. Sent as u32 offset + up to 0x100 bytes per message. */
+#define ACTIVE_INFO_LEN     0x164
+#define ACTIVE_HOST_LEN     0x80
+#define ACTIVE_PORT_OFF     0x140
+#define ACTIVE_ID_OFF       0x142
+#define ACTIVE_CHUNK        0x100
+
+/* Events from the chip (outer type 1, inner command byte), handlers in
+ * ppsapp's dispatcher 0x434174. 0x19 carries Wi-Fi credentials: never log
+ * event data. */
+#define EV_RESET_KEY        0x01
+#define EV_KEY              0x04
+#define EV_PIR              0x05
+#define EV_LINK             0x0a
+#define EV_PROVISION        0x19
+#define EV_TAMPER           0x1c
+#define EV_KEEPALIVE_WAKE   0x25
+#define EV_PIR_CONFIG       0x65
+#define EV_PIR_NOISE        0x67
+
+/* Boot info (hello payload / 0x24 reply), parser 0x433dcc */
+#define BOOTINFO_LEN        32
+#define BI_WAKE_REASON      6
+#define BI_NET_STATE        7
+#define BI_BATT_STATE       8
+#define BI_BATT_PCT         9
+#define BI_RTC              0x10
+#define BI_VENDOR           0x14
+#define BI_CHECKSUM         0x1e
+
+#define DEFAULT_EVENT_HOOK  "/usr/sbin/hi3861-event"
+
 #define HELLO_ID            0xa5
 #define CMD_ID_START        0xa6
 
@@ -124,6 +175,7 @@ struct config {
     char pid_file[256];
     char sock_file[256];
     char status_file[256];
+    char event_hook[256];  /* run as "<hook> <event>" on chip events; "" = off */
 };
 
 /* Daemon runtime state */
@@ -153,6 +205,17 @@ struct daemon_state {
     uint64_t last_rx_ms;
 
     bool ap_mode;          /* softAP requested and not stopped since */
+
+    uint8_t bootinfo[BOOTINFO_LEN];
+    bool has_bootinfo;
+    bool bootinfo_sum_ok;
+
+    uint32_t ev_key, ev_pir, ev_tamper, ev_wake, ev_reset_key;
+    const char *last_event;    /* static name, NULL before the first */
+    uint64_t last_event_ms;
+
+    uint8_t pir_config[16];    /* data of the last event 0x65 */
+    bool has_pir_config;
 };
 
 /* Globals */
@@ -529,6 +592,80 @@ static void send_preamble_sequence(void)
     usleep(100000);
 }
 
+/* Wake reason bits of boot info byte 6: 0x01 key, 0x02 PIR, 0x08 keepalive
+ * packet, 0x20 tamper (CONFIRMED in ppsapp's event handlers). 0x40/0x80 are
+ * set on some models; KM03 reports 0x80 for a network wake (INFERENCE). */
+static void wake_reason_names(uint8_t r, char *out, size_t out_len)
+{
+    static const struct { uint8_t bit; const char *name; } bits[] = {
+        { 0x01, "key" }, { 0x02, "pir" }, { 0x04, "bit2" }, { 0x08, "keepalive" },
+        { 0x10, "bit4" }, { 0x20, "tamper" }, { 0x40, "bit6" }, { 0x80, "net" },
+    };
+    size_t o = 0;
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        if (!(r & bits[i].bit)) continue;
+        o += (size_t)snprintf(out + o, out_len - o, "%s%s", o ? "," : "", bits[i].name);
+        if (o >= out_len) break;
+    }
+    if (!out[0]) snprintf(out, out_len, "power-on");
+}
+
+static void store_bootinfo(const uint8_t *p, size_t len)
+{
+    if (len < BOOTINFO_LEN) return;
+    memcpy(g_state.bootinfo, p, BOOTINFO_LEN);
+    unsigned sum = 0;
+    for (int i = 0; i < BI_CHECKSUM; i++) sum += p[i];
+    g_state.bootinfo_sum_ok = (get_le16(&p[BI_CHECKSUM]) == (sum & 0xffff));
+    g_state.has_bootinfo = true;
+
+    char names[64];
+    wake_reason_names(p[BI_WAKE_REASON], names, sizeof(names));
+    log_msg(LOG_INFO, "Boot info: fw %u.%u.%u (20%02u-%02u-%02u), wake 0x%02x (%s), "
+            "battery state %u, %u%%, checksum %s",
+            p[3], p[4], p[5], p[0], p[1], p[2], p[BI_WAKE_REASON], names,
+            p[BI_BATT_STATE], p[BI_BATT_PCT], g_state.bootinfo_sum_ok ? "ok" : "BAD");
+}
+
+/* Name of a chip event, or NULL for ones without a name. */
+static const char *event_name(uint8_t ev)
+{
+    switch (ev) {
+        case EV_RESET_KEY:      return "reset-key";
+        case EV_KEY:            return "key";
+        case EV_PIR:            return "pir";
+        case EV_LINK:           return "link";
+        case EV_PROVISION:      return "provision";
+        case EV_TAMPER:         return "tamper";
+        case EV_KEEPALIVE_WAKE: return "keepalive";
+        case EV_PIR_CONFIG:     return "pir-config";
+        case EV_PIR_NOISE:      return "pir-noise";
+        default:                return NULL;
+    }
+}
+
+/* Run "<hook> <event>" in the background (double fork: no zombies, no
+ * waiting). Only the event name is passed, never event data. */
+static void run_event_hook(const char *event)
+{
+    if (!g_cfg.event_hook[0] || access(g_cfg.event_hook, X_OK) != 0) return;
+    pid_t pid = fork();
+    if (pid < 0) return;
+    if (pid == 0) {
+        if (fork() == 0) {
+            if (g_nl_fd >= 0) close(g_nl_fd);
+            if (g_ctl_fd >= 0) close(g_ctl_fd);
+            int nul = open("/dev/null", O_RDWR);
+            if (nul >= 0) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+            execl(g_cfg.event_hook, g_cfg.event_hook, event, (char *)NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+}
+
 /* Write atomic status file for external consumption (e.g. Thingino scripts) */
 static void write_status_file(void)
 {
@@ -600,6 +737,27 @@ static void write_status_file(void)
     fprintf(fp, "UPTIME_S=%u\n", uptime_s);
     fprintf(fp, "LAST_SEEN_S=%u\n", last_seen_s);
 
+    if (g_state.has_bootinfo) {
+        char names[64];
+        const uint8_t *b = g_state.bootinfo;
+        wake_reason_names(b[BI_WAKE_REASON], names, sizeof(names));
+        fprintf(fp, "WAKE_REASON=0x%02x\n", b[BI_WAKE_REASON]);
+        fprintf(fp, "WAKE=%s\n", names);
+        fprintf(fp, "CHIP_FW=%u.%u.%u-20%02u%02u%02u\n", b[3], b[4], b[5], b[0], b[1], b[2]);
+        fprintf(fp, "BATTERY_STATE=%u\n", b[BI_BATT_STATE]);
+        fprintf(fp, "BATTERY_PCT=%u\n", b[BI_BATT_PCT]);
+    }
+    fprintf(fp, "EV_KEY=%u\n", g_state.ev_key);
+    fprintf(fp, "EV_PIR=%u\n", g_state.ev_pir);
+    fprintf(fp, "EV_TAMPER=%u\n", g_state.ev_tamper);
+    fprintf(fp, "EV_KEEPALIVE=%u\n", g_state.ev_wake);
+    fprintf(fp, "EV_RESET_KEY=%u\n", g_state.ev_reset_key);
+    if (g_state.last_event) {
+        fprintf(fp, "LAST_EVENT=%s\n", g_state.last_event);
+        fprintf(fp, "LAST_EVENT_S=%u\n",
+                (uint32_t)((now_ms - g_state.last_event_ms) / 1000ULL));
+    }
+
     fclose(fp);
 
     /* Atomic rename */
@@ -638,7 +796,10 @@ static void handle_incoming_payload(const uint8_t *p, size_t len)
 
     switch (type) {
         case MT_HELLO:
-            log_msg(LOG_INFO, "Hi3861L hello acknowledged (32-byte info received)");
+            log_msg(LOG_INFO, "Hi3861L hello acknowledged (%zu-byte info received)",
+                    len - OUTER_HDR_LEN);
+            store_bootinfo(&p[OUTER_HDR_LEN], len - OUTER_HDR_LEN);
+            write_status_file();
             break;
 
         case MT_GET_MAC:
@@ -729,7 +890,10 @@ static void handle_incoming_payload(const uint8_t *p, size_t len)
             g_state.events_recv++;
             if (len >= DATA_OFF && p[8] == MAGIC) {
                 uint16_t cmd = get_le16(&p[9]);
-                log_msg(LOG_INFO, "Device event received: cmd=0x%04x, id=0x%02x", cmd, id);
+                uint8_t ev = p[10];
+                const char *name = event_name(ev);
+                log_msg(LOG_INFO, "Device event received: cmd=0x%04x (%s), id=0x%02x",
+                        cmd, name ? name : "unnamed", id);
 
                 if (cmd == CMD_LINK_EVENT && len >= DATA_OFF + 8) {
                     g_state.link_state = p[16];
@@ -740,8 +904,36 @@ static void handle_incoming_payload(const uint8_t *p, size_t len)
                     write_status_file();
                 }
 
+                if (ev == EV_PIR_CONFIG) {
+                    uint16_t inner = get_le16(&p[14]);
+                    size_t dlen = inner > INNER_HDR_LEN ? inner - INNER_HDR_LEN : 0;
+                    if (dlen > len - DATA_OFF) dlen = len - DATA_OFF;
+                    if (dlen > sizeof(g_state.pir_config)) dlen = sizeof(g_state.pir_config);
+                    memset(g_state.pir_config, 0, sizeof(g_state.pir_config));
+                    memcpy(g_state.pir_config, &p[DATA_OFF], dlen);
+                    g_state.has_pir_config = true;
+                }
+
                 /* Crucial: acknowledge device event with type 2 */
                 send_event_ack(id, cmd);
+
+                /* Wake-source events: count, record, hand to the hook. */
+                uint32_t *counter = NULL;
+                switch (ev) {
+                    case EV_KEY:            counter = &g_state.ev_key; break;
+                    case EV_PIR:            counter = &g_state.ev_pir; break;
+                    case EV_TAMPER:         counter = &g_state.ev_tamper; break;
+                    case EV_KEEPALIVE_WAKE: counter = &g_state.ev_wake; break;
+                    case EV_RESET_KEY:      counter = &g_state.ev_reset_key; break;
+                    default: break;
+                }
+                if (counter) {
+                    (*counter)++;
+                    g_state.last_event = name;
+                    g_state.last_event_ms = get_monotonic_ms();
+                    write_status_file();
+                    run_event_hook(name);
+                }
             }
             break;
 
@@ -789,12 +981,13 @@ static int drain_messages(int timeout_ms)
 
 /* Send a command and wait up to timeout_ms for its reply. Everything else
  * that arrives meanwhile goes through the normal handler. */
-static int request_reply(uint8_t cmd, const uint8_t *data, uint16_t dlen, int timeout_ms)
+static int request_reply_t(uint8_t outer_type, uint8_t cmd, const uint8_t *data,
+                           uint16_t dlen, int timeout_ms)
 {
     g_reply.want = cmd;
     g_reply.got = false;
     g_reply.dlen = 0;
-    if (send_command(cmd_with_checksum(cmd, data, dlen), data, dlen) < 0) {
+    if (send_command_t(outer_type, cmd_with_checksum(cmd, data, dlen), data, dlen) < 0) {
         g_reply.want = 0;
         return -1;
     }
@@ -806,6 +999,11 @@ static int request_reply(uint8_t cmd, const uint8_t *data, uint16_t dlen, int ti
     }
     g_reply.want = 0;
     return g_reply.got ? 0 : -1;
+}
+
+static int request_reply(uint8_t cmd, const uint8_t *data, uint16_t dlen, int timeout_ms)
+{
+    return request_reply_t(MT_CMD_REQ, cmd, data, dlen, timeout_ms);
 }
 
 /* wpa_supplicant-style flags for the chip's auth value, so the portal's
@@ -881,6 +1079,168 @@ static void do_scan(int fd)
     write_status_file();
     if (write(fd, out, o) < 0) { /* ignore */ }
 }
+
+/* ---- Battery-camera commands (wake sources, keepalive server, standby) ---- */
+
+static void reply_fd(int fd, const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0 && write(fd, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1) < 0) {
+        /* ignore */
+    }
+}
+
+/* Send one command and report whether the chip answered. Some commands get
+ * no reply at all on stock either; "no reply" is not an error by itself. */
+static void simple_cmd(int fd, uint8_t outer_type, uint8_t cmd,
+                       const uint8_t *data, uint16_t dlen, const char *label)
+{
+    log_msg(LOG_INFO, "Sending %s (0x%02x)", label, cmd);
+    int rc = request_reply_t(outer_type, cmd, data, dlen, 1500);
+    reply_fd(fd, "OK %s (0x%02x) %s\n", label, cmd, rc == 0 ? "acked" : "sent, no reply");
+}
+
+static void do_bootinfo(int fd, bool refresh)
+{
+    if (refresh || !g_state.has_bootinfo) {
+        if (request_reply(CMDB_BOOTINFO, NULL, 0, 1500) == 0)
+            store_bootinfo(g_reply.data, g_reply.dlen);
+        write_status_file();
+    }
+    if (!g_state.has_bootinfo) {
+        reply_fd(fd, "ERR No boot info\n");
+        return;
+    }
+    const uint8_t *b = g_state.bootinfo;
+    char names[64];
+    wake_reason_names(b[BI_WAKE_REASON], names, sizeof(names));
+    reply_fd(fd, "CHIP_FW=%u.%u.%u\nCHIP_FW_DATE=20%02u-%02u-%02u\n"
+                 "WAKE_REASON=0x%02x\nWAKE=%s\nNET_STATE=%u\n"
+                 "BATTERY_STATE=%u\nBATTERY_PCT=%u\nRSSI=%d\nCHIP_RTC=%u\n"
+                 "VENDOR=%u\nCHECKSUM=%s\n",
+             b[3], b[4], b[5], b[0], b[1], b[2], b[BI_WAKE_REASON], names,
+             b[BI_NET_STATE], b[BI_BATT_STATE], b[BI_BATT_PCT], get_le32(&b[0xc]),
+             (uint32_t)get_le32(&b[BI_RTC]), b[BI_VENDOR],
+             g_state.bootinfo_sum_ok ? "ok" : "bad");
+}
+
+/* One 0x14 message: u32 offset, then up to 0x100 bytes of the block. */
+static uint16_t active_chunk(const uint8_t *blk, size_t off, uint8_t *msg)
+{
+    size_t n = ACTIVE_INFO_LEN - off;
+    if (n > ACTIVE_CHUNK) n = ACTIVE_CHUNK;
+    msg[0] = (uint8_t)off; msg[1] = (uint8_t)(off >> 8); msg[2] = 0; msg[3] = 0;
+    memcpy(&msg[4], &blk[off], n);
+    return (uint16_t)(4 + n);
+}
+
+/* Give the chip its keepalive server, as ppsapp's "active keepalive server"
+ * (0x44e0cc) does: the 0x14 block in 0x100-byte chunks, then the keepalive
+ * interval (0x31). id is the 32-byte device string at +0x142 (stock: its
+ * cloud device id); empty = zeros. */
+static void do_keepalive(int fd, const char *host, unsigned port, unsigned interval,
+                         const char *id)
+{
+    uint8_t blk[ACTIVE_INFO_LEN];
+    memset(blk, 0, sizeof(blk));
+    size_t hl = strlen(host);
+    if (hl == 0 || hl >= ACTIVE_HOST_LEN || port == 0 || port > 65535 ||
+        interval == 0 || interval > 65535) {
+        reply_fd(fd, "ERR usage: KEEPALIVE <host> <port> <interval_s> [id]\n");
+        return;
+    }
+    memcpy(blk, host, hl);
+    put_le16(&blk[ACTIVE_PORT_OFF], (uint16_t)port);
+    if (id && id[0]) {
+        size_t il = strlen(id);
+        if (il > 32) il = 32;
+        memcpy(&blk[ACTIVE_ID_OFF], id, il);
+    }
+
+    log_msg(LOG_INFO, "Setting keepalive server %s:%u, interval %u s (0x14, 0x31)",
+            host, port, interval);
+    unsigned acked = 0, chunks = 0;
+    for (size_t off = 0; off < sizeof(blk); off += ACTIVE_CHUNK) {
+        uint8_t msg[4 + ACTIVE_CHUNK];
+        uint16_t mlen = active_chunk(blk, off, msg);
+        if (request_reply(CMDB_ACTIVE_INFO, msg, mlen, 1500) == 0) acked++;
+        chunks++;
+    }
+    uint8_t iv[4] = { (uint8_t)(interval >> 8), (uint8_t)interval, 0, 0 };
+    int rc = request_reply(CMDB_KA_INTERVAL, iv, sizeof(iv), 1500);
+    reply_fd(fd, "OK keepalive %s:%u: active info %u/%u chunks acked, interval %u s %s\n",
+             host, port, acked, chunks, interval, rc == 0 ? "acked" : "sent, no reply");
+}
+
+static void do_server_get(int fd)
+{
+    if (request_reply(CMDB_GET_SERVER, NULL, 0, 1500) != 0 || g_reply.dlen < 0x22) {
+        reply_fd(fd, "ERR No reply to 0x28 (%u bytes)\n", g_reply.dlen);
+        return;
+    }
+    char host[33];
+    memcpy(host, g_reply.data, 32);
+    host[32] = '\0';
+    for (char *c = host; *c; c++)
+        if ((unsigned char)*c < 0x20 || (unsigned char)*c > 0x7e) *c = '?';
+    reply_fd(fd, "SERVER_HOST=%s\nSERVER_PORT=%u\n", host, get_le16(&g_reply.data[0x20]));
+}
+
+static void do_server_set(int fd, const char *host, unsigned port)
+{
+    uint8_t d[36];
+    memset(d, 0, sizeof(d));
+    size_t hl = strlen(host);
+    if (hl == 0 || hl >= 32 || port == 0 || port > 65535) {
+        reply_fd(fd, "ERR usage: SERVER_SET <host> <port> (host up to 31 bytes)\n");
+        return;
+    }
+    memcpy(d, host, hl);
+    put_le16(&d[0x20], (uint16_t)port);
+    simple_cmd(fd, MT_CMD_REQ, CMDB_SET_SERVER, d, sizeof(d), "set server");
+}
+
+/* 0x64 is answered by event 0x65, not by a reply. */
+static void do_pir_config(int fd)
+{
+    g_state.has_pir_config = false;
+    log_msg(LOG_INFO, "Requesting PIR config (0x64)");
+    request_reply(CMDB_GET_PIR_CONFIG, NULL, 0, 500);
+    uint64_t end = get_monotonic_ms() + 2000;
+    while (!g_state.has_pir_config && get_monotonic_ms() < end)
+        drain_messages(200);
+    if (!g_state.has_pir_config) {
+        reply_fd(fd, "ERR No PIR config event (0x65)\n");
+        return;
+    }
+    const uint8_t *c = g_state.pir_config;
+    char hex[3 * sizeof(g_state.pir_config) + 1];
+    for (size_t i = 0; i < sizeof(g_state.pir_config); i++)
+        snprintf(hex + 3 * i, 4, "%02x ", c[i]);
+    hex[sizeof(hex) - 2] = '\0';
+    reply_fd(fd, "PIR_CONFIG=%s\nPIR_PULSE=%u\nPIR_BLIND=%u\n", hex, c[1], c[2]);
+}
+
+#ifdef HI3861D_STANDBY
+/* Standby (0x03), battery build only: the chip cuts the T31 until a wake
+ * event (PIR, key, tamper, keepalive packet, or the plan_diff timer). Data as
+ * ppsapp's "standby entry" 0x42b630 sends it: u32 1, u32 0, u32 plan_diff. */
+static void do_standby(int fd, unsigned plan_diff)
+{
+    uint8_t d[12];
+    memset(d, 0, sizeof(d));
+    d[0] = 1;
+    d[8] = (uint8_t)plan_diff; d[9] = (uint8_t)(plan_diff >> 8);
+    d[10] = (uint8_t)(plan_diff >> 16); d[11] = (uint8_t)(plan_diff >> 24);
+    log_msg(LOG_WARNING, "Sending STANDBY (0x03), plan_diff %u s: the T31 powers off", plan_diff);
+    reply_fd(fd, "OK standby sent, plan_diff %u s\n", plan_diff);
+    send_command(cmd_with_checksum(CMDB_STANDBY, d, sizeof(d)), d, sizeof(d));
+}
+#endif
 
 /* Parse credentials from a simple key=value or wpa_supplicant.conf file */
 static int load_config_file(const char *path, char *out_ssid, char *out_key)
@@ -1145,6 +1505,54 @@ static void handle_control_connection(void)
                  g_state.ip[0], g_state.ip[1], g_state.ip[2], g_state.ip[3],
                  uptime_s, g_state.hb_recv);
         if (write(cfd, resp, strlen(resp)) < 0) { /* ignore */ }
+    } else if (strcasecmp(buf, "BOOTINFO") == 0 || strcasecmp(buf, "BOOTINFO REFRESH") == 0) {
+        do_bootinfo(cfd, strcasecmp(buf, "BOOTINFO REFRESH") == 0);
+    } else if (strncasecmp(buf, "KEEPALIVE ", 10) == 0) {
+        char host[ACTIVE_HOST_LEN] = {0}, id[33] = {0};
+        unsigned port = 0, interval = 0;
+        int n2 = sscanf(buf + 10, "%127s %u %u %32s", host, &port, &interval, id);
+        if (n2 < 3) reply_fd(cfd, "ERR usage: KEEPALIVE <host> <port> <interval_s> [id]\n");
+        else do_keepalive(cfd, host, port, interval, n2 == 4 ? id : "");
+    } else if (strcasecmp(buf, "SERVER_GET") == 0) {
+        do_server_get(cfd);
+    } else if (strncasecmp(buf, "SERVER_SET ", 11) == 0) {
+        char host[64] = {0};
+        unsigned port = 0;
+        if (sscanf(buf + 11, "%63s %u", host, &port) != 2)
+            reply_fd(cfd, "ERR usage: SERVER_SET <host> <port>\n");
+        else do_server_set(cfd, host, port);
+    } else if (strcasecmp(buf, "ONLINE") == 0) {
+        simple_cmd(cfd, MT_CMD_REQ, CMDB_ONLINE, NULL, 0, "device online");
+    } else if (strncasecmp(buf, "PIR_ENABLE ", 11) == 0) {
+        unsigned v = (unsigned)strtoul(buf + 11, NULL, 0);
+        uint8_t d[4] = { (uint8_t)v, 0, 0, 0 };
+        if (v != 0 && v != 1 && v != 3) reply_fd(cfd, "ERR PIR_ENABLE 0|1|3\n");
+        else simple_cmd(cfd, MT_CMD_REQ_ALT, CMDB_PIR_ENABLE, d, sizeof(d), "PIR enable");
+    } else if (strncasecmp(buf, "PIR_SENS ", 9) == 0) {
+        unsigned sens = 0, pulse = 0;
+        if (sscanf(buf + 9, "%u %u", &sens, &pulse) != 2 || sens > 255 || pulse > 255) {
+            reply_fd(cfd, "ERR usage: PIR_SENS <sens 0..255> <pulse 0..255>\n");
+        } else {
+            uint8_t d[12] = { 3, 0, (uint8_t)sens, (uint8_t)pulse };
+            simple_cmd(cfd, MT_CMD_REQ_ALT, CMDB_PIR_SENS, d, sizeof(d), "PIR sensitivity");
+        }
+    } else if (strncasecmp(buf, "ALARM_INTERVAL ", 15) == 0) {
+        unsigned v = (unsigned)strtoul(buf + 15, NULL, 0);
+        uint8_t d[4] = { (uint8_t)(v >> 8), (uint8_t)v, 0, 0 };
+        if (v == 0 || v > 65535) reply_fd(cfd, "ERR ALARM_INTERVAL 1..65535 (seconds)\n");
+        else simple_cmd(cfd, MT_CMD_REQ, CMDB_ALARM_INTERVAL, d, sizeof(d), "alarm interval");
+    } else if (strncasecmp(buf, "TAMPER ", 7) == 0) {
+        unsigned v = (unsigned)strtoul(buf + 7, NULL, 0);
+        uint8_t d[4] = { (uint8_t)(v ? 1 : 0), 0, 0, 0 };
+        simple_cmd(cfd, MT_CMD_REQ, CMDB_TAMPER, d, sizeof(d), "tamper enable");
+    } else if (strcasecmp(buf, "PIR_CONFIG") == 0) {
+        do_pir_config(cfd);
+    } else if (strncasecmp(buf, "STANDBY ", 8) == 0) {
+#ifdef HI3861D_STANDBY
+        do_standby(cfd, (unsigned)strtoul(buf + 8, NULL, 0));
+#else
+        reply_fd(cfd, "ERR standby is not built into this hi3861d (direct-power build)\n");
+#endif
     } else if (strcasecmp(buf, "PING") == 0) {
         const char *resp = "PONG\n";
         if (write(cfd, resp, strlen(resp)) < 0) { /* ignore */ }
@@ -1309,6 +1717,50 @@ static int run_framing_verification(void)
     n = build_simple(p, MT_HEARTBEAT, 0);
     errors += hexcmp("heartbeat (type 4)", p, n, "5504000000000000");
 
+    /* Battery commands: checksums hand-computed from the layouts above. */
+    {
+#define CHK(name, type, cmdb, data, dlen, want) do { \
+        n = build_cmd(p, type, 0xc0, 0, cmd_with_checksum(cmdb, data, dlen), data, dlen); \
+        errors += hexcmp(name, p, n, want); } while (0)
+        static const uint8_t ka30[4] = { 0x00, 0x1e, 0, 0 };
+        static const uint8_t ai60[4] = { 0x00, 0x3c, 0, 0 };
+        static const uint8_t sb60[12] = { 1, 0, 0, 0, 0, 0, 0, 0, 0x3c, 0, 0, 0 };
+        static const uint8_t pir0[4] = { 0, 0, 0, 0 };
+        static const uint8_t sens30[12] = { 3, 0, 30, 1 };
+        CHK("keepalive interval 0x31, 30 s", MT_CMD_REQ, CMDB_KA_INTERVAL, ka30, 4,
+            "5501c00000000c00" "555b310000000c00" "001e0000");
+        CHK("alarm interval 0x1a, 60 s", MT_CMD_REQ, CMDB_ALARM_INTERVAL, ai60, 4,
+            "5501c00000000c00" "55621a0000000c00" "003c0000");
+        CHK("standby 0x03 {1, 0, 60}", MT_CMD_REQ, CMDB_STANDBY, sb60, 12,
+            "5501c00000001400" "5554030000001400" "01000000" "00000000" "3c000000");
+        CHK("device online 0x2b", MT_CMD_REQ, CMDB_ONLINE, NULL, 0,
+            "5501c00000000800" "55332b0000000800");
+        CHK("get server 0x28", MT_CMD_REQ, CMDB_GET_SERVER, NULL, 0,
+            "5501c00000000800" "5530280000000800");
+        CHK("get boot info 0x24", MT_CMD_REQ, CMDB_BOOTINFO, NULL, 0,
+            "5501c00000000800" "552c240000000800");
+        CHK("PIR enable 0x16 off (type 6)", MT_CMD_REQ_ALT, CMDB_PIR_ENABLE, pir0, 4,
+            "5506c00000000c00" "5522160000000c00" "00000000");
+        CHK("PIR sens 0x15 30/1 (type 6)", MT_CMD_REQ_ALT, CMDB_PIR_SENS, sens30, 12,
+            "5506c00000001400" "554b150000001400" "03001e010000000000000000");
+#undef CHK
+        /* 0x14 chunks for host "a", port 1, no id: 0x100 + 0x64 bytes. */
+        uint8_t blk[ACTIVE_INFO_LEN], msg[4 + ACTIVE_CHUNK];
+        memset(blk, 0, sizeof(blk));
+        blk[0] = 'a';
+        put_le16(&blk[ACTIVE_PORT_OFF], 1);
+        uint16_t ml = active_chunk(blk, 0, msg);
+        n = build_cmd(p, MT_CMD_REQ, 0xc0, 0, cmd_with_checksum(CMDB_ACTIVE_INFO, msg, ml), msg, ml);
+        errors += hexcmp("active info 0x14 chunk 0 header", p, 24,
+                         "5501c00000000c01" "5582140000000c01" "0000000061000000");
+        if (n != 8 + 0x10c) errors++;
+        ml = active_chunk(blk, ACTIVE_CHUNK, msg);
+        n = build_cmd(p, MT_CMD_REQ, 0xc0, 0, cmd_with_checksum(CMDB_ACTIVE_INFO, msg, ml), msg, ml);
+        errors += hexcmp("active info 0x14 chunk 1 header", p, 20,
+                         "5501c00000007000" "5586140000007000" "00010000");
+        if (n != 8 + 0x70 || p[DATA_OFF + 4 + 0x40] != 1) errors++;
+    }
+
     n = build_cmd(p, MT_CMD_REQ_ALT, 0xa6, 0, 0x1623, d_1623, sizeof(d_1623));
     errors += hexcmp("cmd 0x1623", p, n, "5506a60000000c005523160000000c0001000000");
 
@@ -1369,11 +1821,14 @@ static void print_usage(const char *progname)
         "  -c, --config <file>      Read credentials from config file (wpa_supplicant.conf)\n"
         "  -I, --id <string>        Device ID string (cmd 0x2f20)\n"
         "  -P, --preamble           Send stock preamble commands (0x1623, 0x1541, 0x1d29)\n"
+        "  -e, --event-hook <path>  Run \"<path> <event>\" on chip events (default: %s;\n"
+        "                           skipped if missing; \"\" turns it off)\n"
         "\n"
         "Miscellaneous:\n"
         "  -T, --verify-framing     Run framing verification against stock bytes and exit\n"
         "  -h, --help               Display this help text and exit\n",
-        progname, DEFAULT_PID_FILE, DEFAULT_SOCK_FILE, DEFAULT_STATUS_FILE, STOCK_NL_PID);
+        progname, DEFAULT_PID_FILE, DEFAULT_SOCK_FILE, DEFAULT_STATUS_FILE, STOCK_NL_PID,
+        DEFAULT_EVENT_HOOK);
 }
 
 int main(int argc, char **argv)
@@ -1391,6 +1846,7 @@ int main(int argc, char **argv)
     strncpy(g_cfg.pid_file, DEFAULT_PID_FILE, sizeof(g_cfg.pid_file) - 1);
     strncpy(g_cfg.sock_file, DEFAULT_SOCK_FILE, sizeof(g_cfg.sock_file) - 1);
     strncpy(g_cfg.status_file, DEFAULT_STATUS_FILE, sizeof(g_cfg.status_file) - 1);
+    strncpy(g_cfg.event_hook, DEFAULT_EVENT_HOOK, sizeof(g_cfg.event_hook) - 1);
 
     memset(&g_state, 0, sizeof(g_state));
     g_state.link_state = LINK_STATE_UNKNOWN;
@@ -1411,13 +1867,14 @@ int main(int argc, char **argv)
         {"config",         required_argument, NULL, 'c'},
         {"id",             required_argument, NULL, 'I'},
         {"preamble",       no_argument,       NULL, 'P'},
+        {"event-hook",     required_argument, NULL, 'e'},
         {"verify-framing", no_argument,       NULL, 'T'},
         {"help",           no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "fdp:u:S:w:n:vi:j:s:k:c:I:PTh", long_options, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "fdp:u:S:w:n:vi:j:s:k:c:I:Pe:Th", long_options, NULL)) != -1) {
         switch (opt) {
             case 'f':
                 g_cfg.foreground = true;
@@ -1475,6 +1932,9 @@ int main(int argc, char **argv)
                 break;
             case 'P':
                 g_cfg.send_preamble = true;
+                break;
+            case 'e':
+                safe_strcpy(g_cfg.event_hook, optarg, sizeof(g_cfg.event_hook));
                 break;
             case 'T':
                 return run_framing_verification();
