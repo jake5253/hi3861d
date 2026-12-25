@@ -47,9 +47,15 @@ hi3861ctl ap-start THINGINO-a1b2
 
 # Stop it (command 0x09, the disconnect, which also stops the softAP):
 hi3861ctl ap-stop
+
+# Scan for networks (0x3e, then 0x3f per result); prints wpa_cli
+# scan_results format, which the setup portal's api.cgi parses:
+hi3861ctl scan
 ```
 
 After `ap-start`, the chip reports its AP MAC (station MAC + 1) and AP address (`192.168.0.1/24`); they go to the status file as `MAC=` and `IP=`, with `MODE=AP`. The chip runs DHCP for AP clients itself. New credentials (`set-wifi`, `load-config`, `reload`) or a CONNECTED poll set `MODE=STA` again.
+
+`scan` sends 0x3e and waits for its reply (about 0.5 s on hardware), then reads results with 0x3f, one index at a time, until a read fails or returns an empty record (at most 32). Each 48-byte record holds the SSID (+0x00), BSSID (+0x21), channel (+0x27), auth (+0x28, u32) and RSSI in dBm (+0x2c, i32); layout from stock ppsapp's reader. It works in station mode and while the softAP runs: the AP stays up (both CONFIRMED 2026-12-24). Auth 2 is WPA2-PSK (CONFIRMED); the other values are mapped by the usual HiSilicon enum order (INFERENCE), and the raw value is kept in the flags as `[HI-AUTH-n]`. While a scan runs, the heartbeat and poll pause for up to a few seconds, far inside the chip's 180 s limit.
 
 ### Method 2: SIGHUP Signal Reload
 

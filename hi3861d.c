@@ -66,6 +66,21 @@
 #define CMDB_DISCONNECT     0x09
 #define SOFTAP_SSID_LEN     32
 
+/* Scan (ppsapp wifi ops +0x20, FUN at 0x444d30): 0x3e starts a scan and
+ * waits for the reply. 0x3f (ops +0x24, 0x444e18) reads one result: data
+ * u8 index padded to 4 bytes, reply data a 48-byte record (layout from the
+ * reader at 0x430854 and its log format "wifi[%d] ssid:%s auth:%d
+ * channel:%d rssi:%d mac:..."). ppsapp reads indexes until a read fails. */
+#define CMDB_SCAN           0x3e
+#define CMDB_SCAN_RESULT    0x3f
+#define SCAN_RECORD_LEN     48
+#define SCAN_REC_SSID       0x00    /* up to 32 bytes, NUL-terminated */
+#define SCAN_REC_BSSID      0x21    /* 6 bytes */
+#define SCAN_REC_CHANNEL    0x27    /* u8 */
+#define SCAN_REC_AUTH       0x28    /* u32 */
+#define SCAN_REC_RSSI       0x2c    /* i32, dBm */
+#define SCAN_MAX_RESULTS    32
+
 #define HELLO_ID            0xa5
 #define CMD_ID_START        0xa6
 
@@ -151,6 +166,15 @@ static struct config g_cfg;
 static struct daemon_state g_state;
 static const char *g_actual_pid_file = NULL;
 static const char *g_actual_sock_file = NULL;
+
+/* One pending request whose reply (type 2 or 7, same command byte) the
+ * control handler waits for; see request_reply(). */
+static struct {
+    uint8_t want;          /* command byte, 0 = none */
+    bool got;
+    uint16_t dlen;
+    uint8_t data[128];
+} g_reply;
 
 /* Safe string copy guaranteeing NUL termination and no truncation warnings */
 static void safe_strcpy(char *dst, const char *src, size_t dst_size)
@@ -669,6 +693,16 @@ static void handle_incoming_payload(const uint8_t *p, size_t len)
                 uint16_t cmd = get_le16(&p[9]);
                 log_debug("Command reply for 0x%04x (id=0x%02x)", cmd, id);
 
+                if (g_reply.want && p[10] == g_reply.want && !g_reply.got) {
+                    uint16_t inner = get_le16(&p[14]);
+                    size_t dlen = inner > INNER_HDR_LEN ? inner - INNER_HDR_LEN : 0;
+                    if (dlen > len - DATA_OFF) dlen = len - DATA_OFF;
+                    if (dlen > sizeof(g_reply.data)) dlen = sizeof(g_reply.data);
+                    memcpy(g_reply.data, &p[DATA_OFF], dlen);
+                    g_reply.dlen = (uint16_t)dlen;
+                    g_reply.got = true;
+                }
+
                 if (cmd == CMD_STATUS && len >= DATA_OFF + 8) {
                     uint8_t old_state = g_state.link_state;
                     g_state.link_state = p[16];
@@ -751,6 +785,101 @@ static int drain_messages(int timeout_ms)
         timeout_ms = 50; /* short timeout for remaining back-to-back packets */
     }
     return count;
+}
+
+/* Send a command and wait up to timeout_ms for its reply. Everything else
+ * that arrives meanwhile goes through the normal handler. */
+static int request_reply(uint8_t cmd, const uint8_t *data, uint16_t dlen, int timeout_ms)
+{
+    g_reply.want = cmd;
+    g_reply.got = false;
+    g_reply.dlen = 0;
+    if (send_command(cmd_with_checksum(cmd, data, dlen), data, dlen) < 0) {
+        g_reply.want = 0;
+        return -1;
+    }
+    uint64_t end = get_monotonic_ms() + (uint64_t)timeout_ms;
+    while (!g_reply.got) {
+        uint64_t now = get_monotonic_ms();
+        if (now >= end) break;
+        drain_messages((int)(end - now));
+    }
+    g_reply.want = 0;
+    return g_reply.got ? 0 : -1;
+}
+
+/* wpa_supplicant-style flags for the chip's auth value, so the portal's
+ * scan_results parser can be reused. 2 = WPA2-PSK is CONFIRMED (four WPA2
+ * networks, 2026-12-24). The other values follow the usual HiSilicon
+ * security enum order (open, WEP, WPA2-PSK, WPA/WPA2 mix, WPA-PSK, ...):
+ * INFERENCE. Unknown values are shown as WPA2 so the page asks for a
+ * password. The raw value is kept as [HI-AUTH-n]. */
+static const char *scan_auth_flags(uint32_t auth)
+{
+    static char buf[48];
+    const char *f;
+    switch (auth) {
+        case 0:  f = "[ESS]"; break;
+        case 1:  f = "[WEP][ESS]"; break;
+        case 4:  f = "[WPA-PSK-CCMP][ESS]"; break;
+        default: f = "[WPA2-PSK-CCMP][ESS]"; break;
+    }
+    snprintf(buf, sizeof(buf), "%s[HI-AUTH-%u]", f, auth);
+    return buf;
+}
+
+static unsigned channel_to_freq(unsigned ch)
+{
+    if (ch == 14) return 2484;
+    if (ch >= 1 && ch <= 13) return 2407 + 5 * ch;
+    return 0;
+}
+
+/* Scan and write the results to fd in `wpa_cli scan_results` format:
+ * a header line, then bssid, frequency, signal (dBm), flags, ssid. */
+static void do_scan(int fd)
+{
+    char out[4096];
+    size_t o = 0;
+
+    log_msg(LOG_INFO, "Wi-Fi scan requested (0x3e)");
+    if (request_reply(CMDB_SCAN, NULL, 0, 8000) != 0) {
+        const char *resp = "ERR No reply to the scan request\n";
+        if (write(fd, resp, strlen(resp)) < 0) { /* ignore */ }
+        return;
+    }
+
+    o += (size_t)snprintf(out + o, sizeof(out) - o,
+                          "bssid / frequency / signal level / flags / ssid\n");
+    unsigned count = 0;
+    for (unsigned idx = 0; idx < SCAN_MAX_RESULTS; idx++) {
+        uint8_t q[4] = { (uint8_t)idx, 0, 0, 0 };
+        if (request_reply(CMDB_SCAN_RESULT, q, sizeof(q), 1000) != 0) break;
+        if (g_reply.dlen < SCAN_RECORD_LEN) break;
+        const uint8_t *r = g_reply.data;
+
+        char ssid[33];
+        memcpy(ssid, &r[SCAN_REC_SSID], 32);
+        ssid[32] = '\0';
+        for (char *c = ssid; *c; c++)
+            if ((unsigned char)*c < 0x20 || *c == 0x7f) *c = '?';
+        const uint8_t *b = &r[SCAN_REC_BSSID];
+        if (!ssid[0] && !(b[0] | b[1] | b[2] | b[3] | b[4] | b[5])) break;
+
+        unsigned ch = r[SCAN_REC_CHANNEL];
+        uint32_t auth = (uint32_t)get_le32(&r[SCAN_REC_AUTH]);
+        int32_t rssi = get_le32(&r[SCAN_REC_RSSI]);
+        log_debug("scan[%u] ch=%u auth=%u rssi=%d ssid=%s", idx, ch, auth, rssi, ssid);
+        if (o + 128 < sizeof(out))
+            o += (size_t)snprintf(out + o, sizeof(out) - o,
+                                  "%02x:%02x:%02x:%02x:%02x:%02x\t%u\t%d\t%s\t%s\n",
+                                  b[0], b[1], b[2], b[3], b[4], b[5],
+                                  channel_to_freq(ch), rssi, scan_auth_flags(auth), ssid);
+        count++;
+    }
+    log_msg(LOG_INFO, "Wi-Fi scan: %u result(s)", count);
+    write_status_file();
+    if (write(fd, out, o) < 0) { /* ignore */ }
 }
 
 /* Parse credentials from a simple key=value or wpa_supplicant.conf file */
@@ -991,6 +1120,8 @@ static void handle_control_connection(void)
         write_status_file();
         const char *resp = "OK softAP stopped\n";
         if (write(cfd, resp, strlen(resp)) < 0) { /* ignore */ }
+    } else if (strcasecmp(buf, "SCAN") == 0) {
+        do_scan(cfd);
     } else if (strcasecmp(buf, "STATUS") == 0) {
         char resp[512];
         const char *state_str = (g_state.link_state == LINK_STATE_CONNECTED) ? "CONNECTED" :
@@ -1163,6 +1294,16 @@ static int run_framing_verification(void)
         n = build_cmd(p, MT_CMD_REQ, 0xa9, 0, cmd_with_checksum(0x02, NULL, 0), NULL, 0);
         errors += hexcmp("checksum helper matches status poll 0x020a", p, n,
                          "5501a90000000800" "550a020000000800");
+    }
+
+    /* Scan: hand-computed from ppsapp's builders (inner length 8 and 12). */
+    {
+        static const uint8_t idx3[4] = { 3, 0, 0, 0 };
+        n = build_cmd(p, MT_CMD_REQ, 0xb4, 0, cmd_with_checksum(CMDB_SCAN, NULL, 0), NULL, 0);
+        errors += hexcmp("scan 0x3e", p, n, "5501b40000000800" "55463e0000000800");
+        n = build_cmd(p, MT_CMD_REQ, 0xb5, 0, cmd_with_checksum(CMDB_SCAN_RESULT, idx3, 4), idx3, 4);
+        errors += hexcmp("scan result 0x3f, index 3", p, n,
+                         "5501b50000000c00" "554e3f0000000c00" "03000000");
     }
 
     n = build_simple(p, MT_HEARTBEAT, 0);
